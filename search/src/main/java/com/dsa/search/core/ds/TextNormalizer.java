@@ -37,13 +37,14 @@ public class TextNormalizer {
         "prove", "show", "verify", "solve", "find", "calculate", "compute", "evaluate",
         "determine", "obtain", "draw", "construct", "design", "implement", "analyze",
         "analyse", "justify", "comment", "following", "given", "below", "marks", "mark",
-        "question", "unit", "module", "chapter", "part", "section", "attempt", "answer"
+        "question", "unit", "module", "chapter", "part", "section", "attempt", "answer", "working"
     )));
 
     private static final Pattern ACRONYM_DEF_PATTERN =
         Pattern.compile("\\b([A-Z][a-zA-Z]+(?:\\s+[A-Z]?[a-zA-Z]+){1,4})\\s*\\(([A-Z]{2,8})\\)");
 
     private final MyHashTable<String, String> synonymMap = new MyHashTable<>(128);
+    private final Set<String> learnedAcronyms = new LinkedHashSet<>();
 
     public TextNormalizer() {
         registerDefaultAcademicSynonyms();
@@ -113,6 +114,16 @@ public class TextNormalizer {
         addAlias("cisc", "complex instruction set computer");
         addAlias("dma", "direct memory access");
         addAlias("io", "input output");
+        addAlias("ll", "linked list");
+        addAlias("dll", "doubly linked list");
+        addAlias("cll", "circular linked list");
+        addAlias("avl", "avl tree self balancing");
+        addAlias("bpt", "b plus tree");
+        addAlias("hash", "hashing hash table");
+        addAlias("push", "stack push operation");
+        addAlias("pop", "stack pop operation");
+        addAlias("enqueue", "queue enqueue operation");
+        addAlias("dequeue", "queue dequeue operation");
     }
 
     public void addAlias(String acronym, String expansion) {
@@ -125,7 +136,7 @@ public class TextNormalizer {
     }
 
     /**
-     * Dynamically learns "Full Term (ACR)" pairs from syllabus or professor notes.
+     * Dynamically learns "Full Term (ACR)" pairs from isolated subject content, professor notes, or validated PYQs.
      */
     public void learnAcronymsFromText(String rawText) {
         if (rawText == null || rawText.isBlank()) return;
@@ -134,7 +145,12 @@ public class TextNormalizer {
             String fullTerm = m.group(1).trim();
             String acronym = m.group(2).trim();
             addAlias(acronym, fullTerm);
+            learnedAcronyms.add(acronym.toUpperCase(Locale.ROOT) + " = " + fullTerm);
         }
+    }
+
+    public List<String> getLearnedAcronyms() {
+        return new ArrayList<>(learnedAcronyms);
     }
 
     public List<String> extractContentTokens(String text) {
@@ -171,24 +187,62 @@ public class TextNormalizer {
     }
 
     /**
-     * Produces unigram + weighted bigram feature terms for higher precision matching.
+     * Produces unigrams, bigrams, and trigrams for high-precision academic phrase matching.
      */
     public List<String> extractNgramFeatures(String text) {
         List<String> unigrams = extractContentTokens(text);
         if (unigrams.isEmpty()) return List.of();
 
-        List<String> features = new ArrayList<>(unigrams.size() * 2);
+        List<String> features = new ArrayList<>(unigrams.size() * 3);
         features.addAll(unigrams);
         for (int i = 0; i < unigrams.size() - 1; i++) {
             String a = unigrams.get(i);
             String b = unigrams.get(i + 1);
             if (!a.equals(b)) {
-                // Bigram appears twice to give multi-word technical phrases extra weight
-                String bigram = a + "_" + b;
-                features.add(bigram);
+                features.add(a + "_" + b);
+            }
+            if (i < unigrams.size() - 2) {
+                String c = unigrams.get(i + 2);
+                if (!a.equals(b) && !b.equals(c)) {
+                    features.add(a + "_" + b + "_" + c);
+                }
             }
         }
         return features;
+    }
+
+    /**
+     * Classifies fine-grained question intent so distinct question types
+     * (e.g., stack operations vs stack-vs-queue comparison vs linked-list implementation)
+     * do not accidentally merge in DSU clustering.
+     */
+    public String classifyIntent(String text) {
+        if (text == null || text.isBlank()) return "CONCEPTUAL";
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.matches(".*\\b(compare|contrast|differentiate|distinguish|difference\\s+between|versus|vs\\.?)\\b.*")) {
+            return "COMPARISON";
+        }
+        if (lower.matches(".*\\b(implement|program|code|write\\s+a\\s+function|write\\s+a\\s+program|using\\s+linked\\s+list|using\\s+array|using\\s+stack|class\\s+demonstrating)\\b.*")) {
+            return "IMPLEMENTATION";
+        }
+        if (lower.matches(".*\\b(calculate|compute|solve|gantt|waiting\\s+time|page\\s+fault|hit\\s+ratio|trace|simulate|insert\\s+the\\s+keys|safe\\s+sequence|given\\s+the\\s+following)\\b.*")) {
+            return "NUMERICAL";
+        }
+        if (lower.matches(".*\\b(derive|derivation|prove|recurrence|complexity\\s+proof|theorem|formula)\\b.*")) {
+            return "DERIVATION";
+        }
+        if (lower.matches(".*\\b(operations?|working|mechanism|algorithm|steps?|push|pop|enqueue|dequeue|traversal)\\b.*")) {
+            return "OPERATIONS";
+        }
+        if (lower.matches(".*\\b(define|what\\s+is|what\\s+are|state|advantages|disadvantages|applications)\\b.*")) {
+            return "DEFINITION";
+        }
+        return "CONCEPTUAL";
+    }
+
+    public boolean hasNegationOrException(String text) {
+        if (text == null) return false;
+        return text.toLowerCase(Locale.ROOT).matches(".*\\b(not|never|except|without|cannot|fails?|violation|invalid)\\b.*");
     }
 
     /**
@@ -210,6 +264,7 @@ public class TextNormalizer {
     public String stem(String word) {
         if (word == null || word.length() <= 3) return word == null ? "" : word;
         String w = word.toLowerCase(Locale.ROOT);
+        if ("safety".equals(w)) return "safe";
 
         if (w.endsWith("ies") && w.length() > 4) {
             w = w.substring(0, w.length() - 3) + "y";

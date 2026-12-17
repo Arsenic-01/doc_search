@@ -329,11 +329,26 @@ public class InvertedIndex {
         }
     }
 
+    private static final Set<String> TEXTBOOK_FILLER_TERMS = Set.of(
+        "one", "two", "three", "four", "five", "six", "using", "use", "used", "own", "each",
+        "provide", "providing", "syntax", "suitable", "program", "write", "develop", "implement",
+        "elaborate", "explain", "discuss", "demonstrate", "key", "distinction", "method", "methods",
+        "questions", "question", "important", "features", "java"
+    );
+
     /**
      * Finds the top textbook/notes pages matching a list of keywords (used by PYQ Analyzer
      * to link suggested practice questions directly to exact textbook pages).
      */
     public List<SearchResult> findSupportingPages(List<String> keywords, int maxDocs) {
+        return findSupportingPages(keywords, maxDocs, null);
+    }
+
+    public List<SearchResult> findSupportingPages(
+        List<String> keywords,
+        int maxDocs,
+        Set<String> allowedDocuments
+    ) {
         if (keywords == null || keywords.isEmpty()) {
             return List.of();
         }
@@ -347,7 +362,7 @@ public class InvertedIndex {
             List<String> cleanTerms = new ArrayList<>();
             for (String k : keywords) {
                 String norm = normalizeToken(k);
-                if (norm.length() >= 2 && !cleanTerms.contains(norm)) {
+                if (norm.length() >= 3 && !TEXTBOOK_FILLER_TERMS.contains(norm) && !cleanTerms.contains(norm)) {
                     cleanTerms.add(norm);
                 }
             }
@@ -359,7 +374,7 @@ public class InvertedIndex {
             Map<String, Double> docScores = new HashMap<>();
             Map<String, Map<Integer, Double>> docPageScores = new HashMap<>();
             Map<String, Map<Integer, Set<Integer>>> docPageLines = new HashMap<>();
-            Map<String, Set<String>> docMatchedTerms = new HashMap<>();
+            Map<String, Map<Integer, Set<String>>> docPageMatchedTerms = new HashMap<>();
 
             for (String term : cleanTerms) {
                 if (!bloomFilter.mightContain(term)) continue;
@@ -368,9 +383,16 @@ public class InvertedIndex {
 
                 double idf = Math.log10(1.0 + (double) pageCount / postings.size());
                 for (Posting p : postings) {
+                    if (allowedDocuments != null && !allowedDocuments.isEmpty()
+                        && !allowedDocuments.contains(p.documentName)) {
+                        continue;
+                    }
                     double score = (1.0 + Math.log10(p.termFrequency)) * idf;
                     docScores.merge(p.documentName, score, Double::sum);
-                    docMatchedTerms.computeIfAbsent(p.documentName, k -> new HashSet<>()).add(term);
+                    docPageMatchedTerms
+                        .computeIfAbsent(p.documentName, k -> new HashMap<>())
+                        .computeIfAbsent(p.pageNumber, k -> new HashSet<>())
+                        .add(term);
                     docPageScores
                         .computeIfAbsent(p.documentName, k -> new HashMap<>())
                         .merge(p.pageNumber, score, Double::sum);
@@ -385,27 +407,53 @@ public class InvertedIndex {
                 return List.of();
             }
 
-            // Filter out weak single-word incidental matches when multiple keywords are queried
-            int minTermsRequired = cleanTerms.size() >= 3 ? 2 : 1;
+            // Require >= 2 distinct non-filler domain keywords on the SAME page when query has >= 2 terms
+            int minPageTermsRequired = cleanTerms.size() >= 2 ? 2 : 1;
             TopKHeap<SearchResult> heap = new TopKHeap<>(maxDocs, SearchResult::getScore);
             Pattern highlightPattern = buildHighlightPattern(cleanTerms);
 
             for (Map.Entry<String, Double> entry : docScores.entrySet()) {
                 String doc = entry.getKey();
-                int matchedCount = docMatchedTerms.getOrDefault(doc, Set.of()).size();
-                if (matchedCount < minTermsRequired) {
+                Map<Integer, Double> pScores = docPageScores.getOrDefault(doc, Map.of());
+                Map<Integer, Set<String>> pageTermsMap = docPageMatchedTerms.getOrDefault(doc, Map.of());
+                Map<Integer, String[]> docCache = pageTextCache.getOrDefault(doc, Map.of());
+
+                // Filter and boost individual pages based on same-page term density, explanatory quality, and headings
+                Map<Integer, Double> refinedPageScores = new HashMap<>();
+                for (Map.Entry<Integer, Double> pe : pScores.entrySet()) {
+                    int pageNum = pe.getKey();
+                    int samePageTerms = pageTermsMap.getOrDefault(pageNum, Set.of()).size();
+                    if (samePageTerms < minPageTermsRequired) {
+                        continue;
+                    }
+                    String[] cachedLines = docCache.get(pageNum);
+                    if (isBoilerplateTextbookPage(cachedLines)) {
+                        continue;
+                    }
+                    double bonus = computePageExplanationBonus(cachedLines, cleanTerms);
+                    double totalPageScore = pe.getValue() + bonus;
+                    if (totalPageScore >= 1.5) {
+                        refinedPageScores.put(pageNum, totalPageScore);
+                    }
+                }
+
+                if (refinedPageScores.isEmpty()) {
                     continue;
                 }
-                Map<Integer, Double> pScores = docPageScores.getOrDefault(doc, Map.of());
-                List<Integer> topPages = new ArrayList<>(pScores.keySet());
-                topPages.sort((a, b) -> Double.compare(pScores.getOrDefault(b, 0.0), pScores.getOrDefault(a, 0.0)));
+
+                List<Integer> topPages = new ArrayList<>(refinedPageScores.keySet());
+                topPages.sort((a, b) -> Double.compare(
+                    refinedPageScores.getOrDefault(b, 0.0),
+                    refinedPageScores.getOrDefault(a, 0.0)
+                ));
                 if (topPages.size() > 2) {
                     topPages = topPages.subList(0, 2);
                 }
 
+                double bestDocScore = 0.0;
                 List<PageMatch> pageMatches = new ArrayList<>();
-                Map<Integer, String[]> docCache = pageTextCache.getOrDefault(doc, Map.of());
                 for (int pageNum : topPages) {
+                    bestDocScore += refinedPageScores.getOrDefault(pageNum, 0.0);
                     Set<Integer> lineIndices = docPageLines.getOrDefault(doc, Map.of()).getOrDefault(pageNum, Set.of());
                     String[] cachedLines = docCache.get(pageNum);
                     List<LineSnippet> snippets = new ArrayList<>();
@@ -420,7 +468,8 @@ public class InvertedIndex {
                     pageMatches.add(new PageMatch(pageNum, lineIndices.size(), snippets));
                 }
 
-                heap.add(new SearchResult(0, doc, pageMatches, entry.getValue(), null));
+                double roundedScore = Math.round(bestDocScore * 100.0) / 100.0;
+                heap.add(new SearchResult(0, doc, pageMatches, roundedScore, null));
             }
 
             List<SearchResult> results = heap.getSortedResults();
@@ -563,6 +612,61 @@ public class InvertedIndex {
             }
         }
         return bestMatch;
+    }
+
+    private boolean isBoilerplateTextbookPage(String[] lines) {
+        if (lines == null || lines.length == 0) return true;
+        int dotLeaderLines = 0;
+        int indexLikeLines = 0;
+        int nonEmpty = 0;
+        StringBuilder head = new StringBuilder();
+
+        for (int i = 0; i < lines.length; i++) {
+            String t = lines[i] == null ? "" : lines[i].trim();
+            if (t.isEmpty()) continue;
+            nonEmpty++;
+            if (i < 6) head.append(t.toLowerCase(Locale.ROOT)).append(' ');
+            if (t.matches(".*\\.{4,}\\s*\\d+\\s*$")) dotLeaderLines++;
+            if (t.matches("^[A-Za-z][A-Za-z\\s\\-,]{2,35}\\s+\\d{1,3}(?:,\\s*\\d{1,3})*$")) indexLikeLines++;
+        }
+
+        if (nonEmpty == 0) return true;
+        String headStr = head.toString();
+        if (headStr.contains("table of contents") || headStr.contains("isbn ") || headStr.contains("all rights reserved")
+            || headStr.contains("bibliography") || headStr.startsWith("index ")) {
+            return true;
+        }
+        return dotLeaderLines >= 4 || indexLikeLines >= 6;
+    }
+
+    private double computePageExplanationBonus(String[] lines, List<String> cleanTerms) {
+        if (lines == null || lines.length == 0) return 0.0;
+        double bonus = 0.0;
+        String joined = String.join(" ", lines).toLowerCase(Locale.ROOT);
+
+        // Phrase proximity bonus for adjacent query terms
+        for (int i = 0; i < cleanTerms.size() - 1; i++) {
+            if (joined.contains(cleanTerms.get(i) + " " + cleanTerms.get(i + 1))) {
+                bonus += 0.65;
+            }
+        }
+
+        // Heading / chapter / section line match bonus
+        int headingLimit = Math.min(lines.length, 15);
+        for (int i = 0; i < headingLimit; i++) {
+            String line = lines[i] == null ? "" : lines[i].trim().toLowerCase(Locale.ROOT);
+            if (line.length() >= 4 && line.length() <= 80) {
+                int hits = 0;
+                for (String term : cleanTerms) {
+                    if (line.contains(term)) hits++;
+                }
+                if (hits >= 2 || (hits == 1 && (line.contains("chapter") || line.contains("section") || line.matches("^\\d+(?:\\.\\d+)*\\s+.*")))) {
+                    bonus += 0.75;
+                    break;
+                }
+            }
+        }
+        return bonus;
     }
 
     private static String normalizeToken(String raw) {

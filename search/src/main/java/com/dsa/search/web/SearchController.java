@@ -5,9 +5,13 @@ import com.dsa.search.core.InvertedIndex.IndexTelemetry;
 import com.dsa.search.core.SearchResult;
 import com.dsa.search.core.ds.Trie.WordSuggestion;
 import com.dsa.search.pyq.PyqAnalyzerService;
+import com.dsa.search.pyq.PyqModels.AnalysisPreview;
 import com.dsa.search.pyq.PyqModels.AnalyzePyqRequest;
 import com.dsa.search.pyq.PyqModels.AnalyzePyqResponse;
+import com.dsa.search.pyq.PyqModels.DiscoverSubjectsRequest;
+import com.dsa.search.pyq.PyqModels.DiscoverSubjectsResponse;
 import com.dsa.search.service.DocumentService;
+import com.dsa.search.service.ExtractedPage;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -87,6 +91,25 @@ public class SearchController {
     public ResponseEntity<Map<String, Object>> deleteDocument(@RequestParam("title") String title) {
         boolean deleted = documentService.deleteDocument(title);
         return ResponseEntity.ok(Map.of("deleted", deleted, "title", title));
+    }
+
+    @PostMapping("/pyq/discover-subjects")
+    public ResponseEntity<DiscoverSubjectsResponse> discoverSubjects(@RequestBody DiscoverSubjectsRequest request) {
+        return ResponseEntity.ok(pyqAnalyzerService.discoverSubjects(request));
+    }
+
+    @PostMapping("/pyq/discover-subjects-pdf")
+    public ResponseEntity<DiscoverSubjectsResponse> discoverSubjectsFromPdf(
+        @RequestParam("file") MultipartFile file,
+        @RequestParam(value = "forceOcr", defaultValue = "false") boolean forceOcr
+    ) throws Exception {
+        List<ExtractedPage> pages = documentService.extractStructuredPages(file.getBytes(), forceOcr);
+        return ResponseEntity.ok(pyqAnalyzerService.discoverSubjectsFromPages(pages));
+    }
+
+    @PostMapping("/pyq/preview")
+    public ResponseEntity<AnalysisPreview> previewPyqs(@RequestBody AnalyzePyqRequest request) {
+        return ResponseEntity.ok(pyqAnalyzerService.preview(request));
     }
 
     @PostMapping("/pyq/analyze")

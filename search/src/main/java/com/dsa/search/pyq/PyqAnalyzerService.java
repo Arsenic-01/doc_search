@@ -26,6 +26,7 @@ public class PyqAnalyzerService {
 
     private final InvertedIndex invertedIndex;
     private final PyqAnalyzerProperties properties;
+    private final OptionalLlmRefinerService llmRefinerService;
     private final DocumentNoiseFilter noiseFilter = new DocumentNoiseFilter();
     private final SubjectCatalogDiscovery catalogDiscovery = new SubjectCatalogDiscovery();
     private final SubjectLocator subjectLocator = new SubjectLocator();
@@ -34,13 +35,22 @@ public class PyqAnalyzerService {
     private final ProfNotesParser profNotesParser = new ProfNotesParser();
 
     public PyqAnalyzerService(InvertedIndex invertedIndex) {
-        this(invertedIndex, new PyqAnalyzerProperties());
+        this(invertedIndex, new PyqAnalyzerProperties(), new OptionalLlmRefinerService());
+    }
+
+    public PyqAnalyzerService(InvertedIndex invertedIndex, PyqAnalyzerProperties properties) {
+        this(invertedIndex, properties, new OptionalLlmRefinerService());
     }
 
     @Autowired
-    public PyqAnalyzerService(InvertedIndex invertedIndex, PyqAnalyzerProperties properties) {
+    public PyqAnalyzerService(
+        InvertedIndex invertedIndex,
+        PyqAnalyzerProperties properties,
+        OptionalLlmRefinerService llmRefinerService
+    ) {
         this.invertedIndex = invertedIndex;
         this.properties = properties;
+        this.llmRefinerService = llmRefinerService == null ? new OptionalLlmRefinerService() : llmRefinerService;
     }
 
     public DiscoverSubjectsResponse discoverSubjects(DiscoverSubjectsRequest request) {
@@ -77,11 +87,26 @@ public class PyqAnalyzerService {
 
         int topK = request.getTopK() == null ? 15 : Math.max(5, Math.min(40, request.getTopK()));
         PreparedContext ctx = prepareInputs(request, normalizer);
-        AnalysisPreview preview = buildPreview(ctx);
+        OptionalLlmRefinerService.LlmConfig llmCfg = llmRefinerService.resolveConfig(request, properties);
 
         List<SyllabusTopic> syllabusTopics = ctx.syllabusTopics;
         List<Directive> directives = ctx.directives;
-        List<ParsedQuestion> allQuestions = ctx.processedPapers.getAcceptedQuestions();
+        List<ParsedQuestion> allQuestions = new ArrayList<>(ctx.processedPapers.getAcceptedQuestions());
+        if (request.getExcludedQuestionIds() != null && !request.getExcludedQuestionIds().isEmpty()) {
+            Set<String> excludedIds = new HashSet<>(request.getExcludedQuestionIds());
+            allQuestions.removeIf(q -> q.getId() != null && excludedIds.contains(q.getId()));
+        }
+        AnalysisPreview preview = buildPreview(ctx);
+        if (llmCfg.active) {
+            allQuestions = llmRefinerService.refineQuestionsIfEnabled(
+                preview.getDetectedSubjectName(),
+                syllabusTopics,
+                allQuestions,
+                normalizer,
+                llmCfg,
+                ctx.warnings
+            );
+        }
 
         // Determine latest year across accepted questions
         int latestYear = 2020;
@@ -380,8 +405,11 @@ public class PyqAnalyzerService {
             );
 
             // Normalized calibrated practice priority score (bounded 0..100)
+            // Single-paper appearances cannot claim cross-exam repetition frequency
             double freqRatio = Math.min(1.0, (double) uniqueFrequency / totalAcceptedPapers);
-            double repeatNorm = Math.min(1.0, 0.45 * freqRatio + 0.55 * Math.min(1.0, (uniqueFrequency - 1) / 3.0));
+            double repeatNorm = uniqueFrequency <= 1
+                ? 0.0
+                : Math.min(1.0, 0.45 * freqRatio + 0.55 * Math.min(1.0, (uniqueFrequency - 1) / 3.0));
             double repeatScore = repeatNorm * properties.getWeightUniqueFrequency();
 
             double marksNorm = Math.min(1.0, avgMarks / 12.0);
@@ -452,8 +480,12 @@ public class PyqAnalyzerService {
                 excludedClusters.add(cluster);
             } else {
                 String tier;
-                if (profBoosted && totalScore >= 40.0) {
+                if ("OUTSIDE_SYLLABUS".equals(alignmentStatus)) {
+                    tier = "OUTSIDE_SYLLABUS";
+                } else if (profBoosted && totalScore >= 40.0) {
                     tier = "PROF_FOCUS";
+                } else if (totalAcceptedPapers == 1 && uniqueFrequency == 1) {
+                    tier = "SINGLE_EXAM";
                 } else if (totalScore >= 52.0 || (uniqueFrequency >= 2 && avgMarks >= 7.0)) {
                     tier = "MUST_PRACTICE";
                 } else if (totalScore >= 34.0) {
@@ -476,11 +508,15 @@ public class PyqAnalyzerService {
         }
         List<QuestionCluster> recommended = topHeap.getSortedResults();
 
+        Set<String> allowedTextbookDocs = (request.getAllowedTextbookDocuments() == null || request.getAllowedTextbookDocuments().isEmpty())
+            ? null
+            : new HashSet<>(request.getAllowedTextbookDocuments());
+
         for (int i = 0; i < recommended.size(); i++) {
             QuestionCluster qc = recommended.get(i);
             qc.setRank(i + 1);
             List<String> keywords = normalizer.extractSearchKeywords(qc.getCanonicalQuestion(), 5);
-            qc.setTextbookReferences(invertedIndex.findSupportingPages(keywords, 2));
+            qc.setTextbookReferences(invertedIndex.findSupportingPages(keywords, 2, allowedTextbookDocs));
         }
 
         // Unit breakdown & intelligent syllabus gap detection
@@ -538,7 +574,17 @@ public class PyqAnalyzerService {
             int uMarks = unitMarksTotals.getOrDefault(unit, 0);
             int uQuestions = unitQuestionCounts.getOrDefault(unit, 0);
             double weightPct = grandTotalMarks > 0 ? round1(100.0 * uMarks / grandTotalMarks) : 0.0;
-            unitBreakdown.add(new UnitAnalysis(unit, unitActive, unitCovered, uQuestions, uMarks, weightPct, topics));
+            String likelihoodBand;
+            if (totalAcceptedPapers <= 1) {
+                likelihoodBand = uQuestions > 0 ? "SINGLE_PAPER_BASELINE" : "LOW_EVIDENCE";
+            } else if (weightPct >= 22.0 || uQuestions >= 3) {
+                likelihoodBand = "HIGH_LIKELIHOOD";
+            } else if (uQuestions >= 1) {
+                likelihoodBand = "MODERATE_LIKELIHOOD";
+            } else {
+                likelihoodBand = "LOW_EVIDENCE";
+            }
+            unitBreakdown.add(new UnitAnalysis(unit, unitActive, unitCovered, uQuestions, uMarks, weightPct, likelihoodBand, topics));
         }
 
         // Generate clearly labeled synthetic practice prompts (never fabricating historical appearances/marks)
@@ -589,7 +635,7 @@ public class PyqAnalyzerService {
                 (profBoosted || profModified) ? properties.getWeightProfEmphasis() : 0.0
             ));
             List<String> keywords = normalizer.extractSearchKeywords(topic.getTopicName(), 4);
-            gap.setTextbookReferences(invertedIndex.findSupportingPages(keywords, 2));
+            gap.setTextbookReferences(invertedIndex.findSupportingPages(keywords, 2, allowedTextbookDocs));
             gapHeap.add(gap);
         }
 
@@ -641,6 +687,16 @@ public class PyqAnalyzerService {
             domainTrie.getNodeCount(),
             elapsedMs
         ));
+        response.setLlmAssistUsed(llmCfg.active);
+        if (llmCfg.active) {
+            response.setLlmSummary(llmRefinerService.summarizeGroundedPrediction(
+                preview.getDetectedSubjectName(),
+                totalAcceptedPapers,
+                recommended,
+                unitBreakdown,
+                llmCfg
+            ));
+        }
 
         return response;
     }
@@ -868,6 +924,8 @@ public class PyqAnalyzerService {
             ctx.totalNoiseRemoved,
             ctx.processedPapers.getAcceptedQuestions().size(),
             lowConfCount,
+            ctx.processedPapers.getAcceptedQuestions(),
+            new ArrayList<>(invertedIndex.listDocuments().keySet()),
             ctx.warnings
         );
     }

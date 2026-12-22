@@ -290,4 +290,83 @@ class DsaAndPyqTests {
             .anyMatch(q -> q.getCanonicalQuestion().contains("Arrays.sort")
                 && q.getMatchedTopic().toLowerCase(Locale.ROOT).contains("arrays")));
     }
+
+    @Test
+    void ocrNoiseCleanupSamePageTextbookFilterAndSinglePaperCalibration() {
+        String syllabus =
+            "Subject Code: ML2303 Object Oriented Programming\n"
+                + "Unit 1: Object-Oriented Programming and Java Basics\n"
+                + "Inheritance, Polymorphism, Method Overloading, Method Overriding\n"
+                + "Unit 2: Arrays, Strings, and Methods\n"
+                + "Arrays class, Arrays.sort, Arrays.fill, Arrays.toString\n";
+
+        String noisyPaper =
+            "Subject: Object Oriented Programming Subject Code: ML2303 Examination: ESE 2026\n"
+                + "Solve thefollowing two compulsoryquestions.\n"
+                + "questions out of three questions.\n"
+                + "N. No Leve Max I marks\n"
+                + "10 A 3 Java. Discuss the important features of Object-Oriented Programming (OOP) in 5\n"
+                + "3 Develop a Java program to implement polymorphism using a superclass 5 implementation of a calculateSalaryOmethod. 5\n"
+                + "4 Use Arrays class and write a program demonstrating Arrays.sortO, Arrays.filO and Arrays.toSuringO. 5\n";
+
+        InvertedIndex index = new InvertedIndex();
+        // Unrelated IEEE paper has "three" on page 2 and "invalid" on page 4 — should NOT match "polymorphism" or "Arrays"
+        addTestPage(index, "Prompt2Sketch_IEEE_Final_compressed.pdf", 2, "three different sketch proposals");
+        addTestPage(index, "Prompt2Sketch_IEEE_Final_compressed.pdf", 4, "invalid stroke geometry");
+        // Actual textbook has "inheritance" and "polymorphism" on DIFFERENT pages vs SAME page
+        addTestPage(index, "Java_Textbook.pdf", 1, "inheritance in object oriented programming");
+        addTestPage(index, "Java_Textbook.pdf", 2, "polymorphism calculateSalary method overriding");
+        addTestPage(index, "Java_Textbook.pdf", 5, "Arrays sort fill toString binarySearch in java");
+
+        PyqAnalyzerService service = new PyqAnalyzerService(index);
+        AnalyzePyqRequest req = new AnalyzePyqRequest();
+        req.setSubject("OOP ML2303");
+        req.setSyllabusText(syllabus);
+        req.setPapers(List.of(new PyqPaperInput("ESE 2026", 2026, noisyPaper)));
+        req.setAllowedTextbookDocuments(List.of("Java_Textbook.pdf"));
+        req.setTopK(10);
+
+        AnalyzePyqResponse res = service.analyze(req);
+
+        assertFalse(res.getRecommendedQuestions().isEmpty(), "Should extract real questions");
+        assertTrue(res.getRecommendedQuestions().stream().noneMatch(q ->
+            q.getCanonicalQuestion().toLowerCase(Locale.ROOT).contains("compulsoryquestions")
+                || q.getCanonicalQuestion().toLowerCase(Locale.ROOT).contains("leve max")
+                || q.getCanonicalQuestion().toLowerCase(Locale.ROOT).contains("questions out of")
+        ), "Must strip fused instruction/table-header noise");
+
+        assertTrue(res.getRecommendedQuestions().stream().anyMatch(q ->
+            q.getCanonicalQuestion().contains("calculateSalary()")
+        ), "Should repair calculateSalaryOmethod -> calculateSalary() method");
+
+        assertTrue(res.getRecommendedQuestions().stream().anyMatch(q ->
+            q.getCanonicalQuestion().contains("Arrays.sort()")
+                && q.getCanonicalQuestion().contains("Arrays.fill()")
+                && q.getCanonicalQuestion().contains("Arrays.toString()")
+        ), "Should repair Arrays.*O OCR artifacts");
+
+        // Single-paper calibration: no non-prof question should be labeled MUST_PRACTICE from 1 paper
+        assertTrue(res.getRecommendedQuestions().stream()
+            .filter(q -> !"PROF_FOCUS".equals(q.getPriorityTier()))
+            .allMatch(q -> "SINGLE_EXAM".equals(q.getPriorityTier()) || "OUTSIDE_SYLLABUS".equals(q.getPriorityTier())),
+            "Single-paper questions should be labeled SINGLE_EXAM or OUTSIDE_SYLLABUS, not MUST_PRACTICE");
+
+        assertTrue(res.getUnitBreakdown().stream()
+            .anyMatch(u -> "SINGLE_PAPER_BASELINE".equals(u.getLikelihoodBand())),
+            "Single-paper unit breakdown should use SINGLE_PAPER_BASELINE likelihoodBand");
+
+        // Textbook filter & same-page co-occurrence
+        assertTrue(res.getRecommendedQuestions().stream()
+            .flatMap(q -> q.getTextbookReferences().stream())
+            .noneMatch(ref -> ref.getDocumentName().contains("Prompt2Sketch")),
+            "Filtered textbook list must exclude Prompt2Sketch PDF");
+    }
+
+    private static void addTestPage(InvertedIndex index, String doc, int page, String text) {
+        index.cachePageLines(doc, page, new String[]{text});
+        String[] words = text.split("\\s+");
+        for (int i = 0; i < words.length; i++) {
+            index.addWord(words[i], page, doc, 1, i);
+        }
+    }
 }

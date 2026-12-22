@@ -394,7 +394,7 @@ public class PyqQuestionParser {
         text = SECTION_INSTRUCTION_PREFIX.matcher(text).replaceFirst("").trim();
         if (text.length() < 12 || isBoilerplateHeader(text)) return;
 
-        int marks = preMarks != null ? preMarks : 5;
+        int marks = preMarks != null ? preMarks : 0;
         boolean explicitMarksFound = preMarks != null;
 
         Matcher m = EXPLICIT_MARKS_PATTERN.matcher(text);
@@ -510,7 +510,7 @@ public class PyqQuestionParser {
         if (m.find()) {
             return Integer.parseInt(m.group(1));
         }
-        return 2024;
+        return 0;
     }
 
     private String classifyQuestionType(String text) {
